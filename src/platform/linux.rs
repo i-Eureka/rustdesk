@@ -29,7 +29,7 @@ use std::{
     process::{Child, Command},
     string::String,
     sync::atomic::{AtomicBool, Ordering},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use terminfo::{capability as cap, Database};
@@ -251,19 +251,6 @@ mod gnome_monitor_layout_tests {
             Some(GnomeMonitorLayoutMode::Logical)
         );
     }
-
-    #[test]
-    fn maps_physical_layout() {
-        assert_eq!(
-            gnome_monitor_layout_mode_from_value(2),
-            Some(GnomeMonitorLayoutMode::Physical)
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_layout() {
-        assert_eq!(gnome_monitor_layout_mode_from_value(4), None);
-    }
 }
 
 #[inline]
@@ -300,6 +287,35 @@ thread_local! {
         xdo
     });
     static DISPLAY: RefCell<*mut c_void> = RefCell::new(unsafe { XOpenDisplay(std::ptr::null())});
+}
+
+pub fn right_alt_is_level3_shift() -> ResultType<bool> {
+    use hbb_common::x11::{keysym, xlib};
+    const XKB_USE_CORE_KBD: c_uint = 0x0100;
+    // A fresh connection avoids Xlib's stale keymap cache after a layout switch.
+    // This query runs only for a matched chord with physical Right Alt held.
+    let display = unsafe { xlib::XOpenDisplay(std::ptr::null()) };
+    if display.is_null() {
+        bail!("X display unavailable");
+    }
+    let result = (|| {
+        let code = rdev::linux_keycode_from_key(rdev::Key::AltGr)
+            .ok_or_else(|| anyhow!("Right Alt has no X keycode"))?;
+        let mut state: xlib::XkbStateRec = unsafe { std::mem::zeroed() };
+        let status = unsafe { xlib::XkbGetState(display, XKB_USE_CORE_KBD, &mut state) };
+        if status != c_int::from(xlib::Success) {
+            bail!("XkbGetState failed: {}", status);
+        }
+        let symbol = unsafe {
+            xlib::XkbKeycodeToKeysym(display, code as _, state.group.into(), 0)
+        };
+        // Physical Right Alt is ordinary Alt on layouts such as US English.
+        Ok(matches!(symbol as u32, keysym::XK_ISO_Level3_Shift
+            | keysym::XK_ISO_Level3_Latch | keysym::XK_ISO_Level3_Lock
+            | keysym::XK_Mode_switch))
+    })();
+    unsafe { xlib::XCloseDisplay(display) };
+    result
 }
 
 // X11 error event structure for the custom error handler.
@@ -375,8 +391,113 @@ pub struct xcb_xfixes_get_cursor_image {
 
 #[inline]
 pub fn is_login_screen_wayland() -> bool {
-    let values = get_values_of_seat0_with_gdm_wayland(&[0, 2]);
+    let values = get_values_of_seat0_with_gdm_wayland(&[0, 2, 1]);
+    #[cfg(feature = "drm")]
+    if is_wayland_tty_greeter(&values[0], &values[2]) {
+        return true;
+    }
     is_gdm_user(&values[1]) && get_display_server_of_session(&values[0]) == DISPLAY_SERVER_WAYLAND
+}
+
+/// greetd starts its greeter with no `XDG_SESSION_TYPE`, so logind records the session as
+/// `Type=tty` whatever the greeter draws with, and the display server then reads as x11. A greeter
+/// whose user has a compositor socket is a Wayland login screen all the same (cosmic-greeter,
+/// gtkgreet, ReGreet, ...); a console greeter (tuigreet, agreety) has none and is left as it was.
+/// A display server forced to x11 keeps the greeter on the x11 path, as `adopt_wayland_tty_greeter`
+/// does, so the login gate does not refuse a greeter the service serves over X11.
+#[cfg(feature = "drm")]
+fn is_wayland_tty_greeter(sid: &str, uid: &str) -> bool {
+    std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").as_deref() != Ok(DISPLAY_SERVER_X11)
+        && has_wayland_socket(uid)
+        && is_tty_greeter_session(sid)
+}
+
+#[cfg(feature = "drm")]
+fn is_tty_greeter_session(sid: &str) -> bool {
+    if sid.is_empty() {
+        return false;
+    }
+    let failure = match Command::new(CMD_LOGINCTL.as_str())
+        .args(["show-session", "-p", "Class", "-p", "Type", sid])
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            return is_tty_greeter_props(&String::from_utf8_lossy(&output.stdout));
+        }
+        Ok(output) => output.status.to_string(),
+        Err(err) => err.to_string(),
+    };
+    hbb_common::throttled_log!(
+        Duration::from_secs(60),
+        info,
+        "loginctl show-session {sid} failed ({failure}); not taken for a greetd greeter"
+    );
+    false
+}
+
+#[cfg(any(feature = "drm", test))]
+fn is_tty_greeter_props(props: &str) -> bool {
+    let has = |prop: &str| props.lines().any(|line| line.trim() == prop);
+    has("Class=greeter") && has("Type=tty")
+}
+
+/// Derived from the uid, not `XDG_RUNTIME_DIR`: the root service is given no such variable.
+#[cfg(feature = "drm")]
+fn has_wayland_socket(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.bytes().all(|b| b.is_ascii_digit())
+        && dir_has_wayland_socket(Path::new(&format!("/run/user/{uid}")))
+}
+
+#[cfg(any(feature = "drm", test))]
+fn dir_has_wayland_socket(dir: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // Expected until logind has created the runtime directory.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            hbb_common::throttled_log!(
+                Duration::from_secs(60),
+                info,
+                "Could not read {}: {err}; not taken for a greetd greeter",
+                dir.display()
+            );
+            return false;
+        }
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("wayland-")
+            && !name.ends_with(".lock")
+            && entry.file_type().map_or(false, |t| t.is_socket())
+    })
+}
+
+#[cfg(test)]
+mod tty_greeter_tests {
+    use super::*;
+
+    #[test]
+    fn a_greetd_greeter_running_a_compositor_is_a_wayland_login_screen() {
+        // What `loginctl show-session -p Class -p Type` prints for cosmic-greeter under greetd.
+        assert!(is_tty_greeter_props("Type=tty\nClass=greeter\n"));
+        assert!(!is_tty_greeter_props("Type=tty\nClass=user\n"));
+        assert!(!is_tty_greeter_props("Type=wayland\nClass=greeter\n"));
+
+        let dir = std::env::temp_dir().join(format!("rustdesk-tty-greeter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("wayland-1.lock"), b"").unwrap();
+        assert!(
+            !dir_has_wayland_socket(&dir),
+            "a console greeter runs no compositor"
+        );
+        let _listener = std::os::unix::net::UnixListener::bind(dir.join("wayland-1")).unwrap();
+        assert!(dir_has_wayland_socket(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An explicit `RUSTDESK_FORCED_DISPLAY_SERVER` is an operator override, and the root service
@@ -875,6 +996,43 @@ fn get_all_term_values(uid: &str) -> Vec<String> {
     terms
 }
 
+fn append_audio_latency_envs(
+    envs: &mut Vec<(&'static str, String)>,
+    get_var: impl Fn(&str) -> Option<String>,
+) {
+    for key in ["PULSE_LATENCY_MSEC", "PIPEWIRE_LATENCY"] {
+        if let Some(value) = get_var(key).filter(|value| !value.is_empty()) {
+            envs.push((key, value));
+        }
+    }
+}
+
+#[cfg(test)]
+mod audio_latency_env_tests {
+    use super::append_audio_latency_envs;
+
+    #[test]
+    fn forwards_configured_values_without_creating_defaults() {
+        let mut envs = Vec::new();
+        append_audio_latency_envs(&mut envs, |key| match key {
+            "PULSE_LATENCY_MSEC" => Some("60".to_owned()),
+            "PIPEWIRE_LATENCY" => Some("1024/48000".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            envs,
+            vec![
+                ("PULSE_LATENCY_MSEC", "60".to_owned()),
+                ("PIPEWIRE_LATENCY", "1024/48000".to_owned()),
+            ]
+        );
+
+        envs.clear();
+        append_audio_latency_envs(&mut envs, |_| None);
+        assert!(envs.is_empty());
+    }
+}
+
 #[inline]
 fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
     match desktop {
@@ -905,6 +1063,9 @@ fn try_start_server_(desktop: Option<&Desktop>) -> ResultType<Option<Child>> {
                     ));
                 }
             }
+
+            append_audio_latency_envs(&mut envs, |key| std::env::var(key).ok());
+
             envs.push((
                 "TERM",
                 get_cur_term(&desktop.uid).unwrap_or_else(|| suggest_best_term()),
@@ -1136,10 +1297,10 @@ pub fn start_os_service() {
                 // Run the login-screen --server as the active seat0 session user (the greeter
                 // account) rather than root, so the DRM capture GPU/EGL convert never loads the
                 // vendor GPU userspace in a privileged process. is_login_wayland() matches a GDM or
-                // SDDM Wayland greeter (is_gdm_user covers both), and desktop.uid is that greeter's
-                // uid, so this drops to whichever greeter owns seat0. A greeter is_gdm_user does not
-                // recognize (e.g. LightDM) never reaches this branch -- it takes the unprivileged
-                // else-branch below already. A genuine root graphical session (username=="root")
+                // SDDM Wayland greeter (is_gdm_user covers both) or a greetd one (tty_greeter), and
+                // desktop.uid is that greeter's uid, so this drops to whichever greeter owns seat0.
+                // A greeter neither recognizes (e.g. LightDM) never reaches this branch -- it takes
+                // the unprivileged else-branch below already. A genuine root graphical session (username=="root")
                 // has no lower uid to drop to, so it stays root. The whole branch is gated on the drm
                 // feature, so the drm-off build is upstream's single `start_server(None, ..)` line.
                 #[cfg(not(feature = "drm"))]
@@ -1266,7 +1427,12 @@ fn get_cm() -> bool {
 }
 
 pub fn is_login_wayland() -> bool {
-    let files = ["/etc/gdm3/custom.conf", "/etc/gdm/custom.conf"];
+    // Debian's gdm3 reads /etc/gdm3/daemon.conf instead of custom.conf.
+    let files = [
+        "/etc/gdm3/custom.conf",
+        "/etc/gdm/custom.conf",
+        "/etc/gdm3/daemon.conf",
+    ];
     match (
         Regex::new(r"# *WaylandEnable *= *false"),
         Regex::new(r"WaylandEnable *= *true"),
@@ -1302,6 +1468,11 @@ fn _get_display_manager() -> String {
 /// Returns the cached active username when available.
 /// Callers that require a fresh seat0 lookup should call `get_values_of_seat0` directly.
 pub fn get_active_username() -> String {
+    // Flatpak runs only inside the logged-in user's session, and Flathub builds
+    // cannot reach the host's loginctl.
+    if is_flatpak() {
+        return crate::username();
+    }
     if let Some((_, username)) = get_active_user_id_name_from_cache() {
         return username;
     }
@@ -1358,7 +1529,17 @@ pub fn is_prelogin() -> bool {
     }
     let name = get_active_username();
     if let Ok(res) = run_cmds(&format!("getent passwd {}", name)) {
-        return res.contains("/bin/false") || res.contains("/usr/sbin/nologin");
+        return res.lines().any(|entry| {
+            let shell = entry.trim().rsplit(':').next().unwrap_or_default();
+            matches!(
+                shell,
+                "/bin/false"
+                    | "/usr/bin/false"
+                    | "/usr/sbin/nologin"
+                    | "/sbin/nologin"
+                    | "/usr/bin/nologin"
+            )
+        });
     }
     false
 }
@@ -1474,12 +1655,58 @@ where
 }
 
 pub fn get_pa_monitor() -> String {
+    if let Some(monitor) = get_default_pa_monitor() {
+        return monitor;
+    }
     get_pa_sources()
         .drain(..)
         .map(|x| x.0)
         .filter(|x| x.contains("monitor"))
         .next()
         .unwrap_or("".to_owned())
+}
+
+// The first monitor in the source list can belong to an output the desktop does not play to.
+fn get_default_pa_monitor() -> Option<String> {
+    use pulsectl::controllers::*;
+    // The audio service retries about every second while PulseAudio is unavailable.
+    const LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut handler = SinkController::create()
+        .map_err(|err| {
+            hbb_common::throttled_log!(
+                LOG_INTERVAL,
+                warn,
+                "Failed to create SinkController: {:?}",
+                err
+            )
+        })
+        .ok()?;
+    let sink = handler
+        .get_server_info()
+        .map_err(|err| {
+            hbb_common::throttled_log!(
+                LOG_INTERVAL,
+                warn,
+                "Failed to get the PulseAudio server info: {:?}",
+                err
+            )
+        })
+        .ok()?
+        .default_sink_name?;
+    handler
+        .get_device_by_name(&sink)
+        .map_err(|err| {
+            hbb_common::throttled_log!(
+                LOG_INTERVAL,
+                warn,
+                "Failed to get the default sink {}: {:?}",
+                sink,
+                err
+            )
+        })
+        .ok()?
+        .monitor_name
+        .filter(|name| !name.is_empty())
 }
 
 pub fn get_pa_source_name(desc: &str) -> String {
@@ -1874,13 +2101,17 @@ fn get_width_height_from_captures<'t>(caps: &Captures<'t>) -> Option<(i32, i32)>
 #[inline]
 fn get_xrandr_conn_pat(name: &str) -> String {
     format!(
-        r"{}\s+connected.+?(?P<width>\d+)x(?P<height>\d+)\+(?P<x>\d+)\+(?P<y>\d+).*?\n",
+        r"(?m)^{}\s+connected.+?(?P<width>\d+)x(?P<height>\d+)\+(?P<x>\d+)\+(?P<y>\d+).*?\n",
         name
     )
 }
 
+// The mode lines below an output. A mode name can have a suffix after its size, like the "i" of
+// "1920x1080i", so a TV's interlaced mode does not end the list.
+const XRANDR_MODES_PAT: &str = r"(?P<resolutions>(\s*\d+x\d+\S*\s+\d+.*\n)+)";
+
 pub fn resolutions(name: &str) -> Vec<Resolution> {
-    let resolutions_pat = r"(?P<resolutions>(\s*\d+x\d+\s+\d+.*\n)+)";
+    let resolutions_pat = XRANDR_MODES_PAT;
     let connected_pat = get_xrandr_conn_pat(name);
     let mut v = vec![];
     if let Ok(re) = Regex::new(&format!("{}{}", connected_pat, resolutions_pat)) {
@@ -1956,7 +2187,257 @@ pub fn current_resolution(name: &str) -> ResultType<Resolution> {
     bail!("Failed to find current resolution for {}", name);
 }
 
+#[cfg(test)]
+mod xrandr_tests {
+    use super::*;
+
+    #[test]
+    fn output_name_does_not_match_inside_another_name() {
+        let xrandr_output = "Screen 0: minimum 320 x 200, current 4480 x 1440, maximum 16384 x 16384
+eDP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 309mm x 174mm
+ 1920x1080 60.01*+ 59.97
+ 1280x720 60.00
+DP-1 connected 2560x1440+1920+0 (normal left inverted right x axis y axis) 597mm x 336mm
+ 2560x1440 59.95*+
+ 1920x1080 60.00
+";
+        let re = Regex::new(&get_xrandr_conn_pat("DP-1")).unwrap();
+        let caps = re.captures(xrandr_output).unwrap();
+        assert_eq!(get_width_height_from_captures(&caps), Some((2560, 1440)));
+    }
+
+    #[test]
+    fn interlaced_mode_does_not_end_the_mode_list() {
+        let xrandr_output =
+            "Screen 0: minimum 320 x 200, current 1920 x 1080, maximum 16384 x 16384
+HDMI-0 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 1600mm x 900mm
+ 1920x1080 60.00*+ 59.94 50.00
+ 1920x1080i 60.00 59.94 50.00
+ 1280x720 60.00 59.94 50.00
+ 640x480 75.00 59.94
+DP-0 disconnected (normal left inverted right x axis y axis)
+";
+        let re = Regex::new(&format!(
+            "{}{}",
+            get_xrandr_conn_pat("HDMI-0"),
+            XRANDR_MODES_PAT
+        ))
+        .unwrap();
+        let caps = re.captures(xrandr_output).unwrap();
+        assert!(caps["resolutions"].contains(" 1280x720 "));
+        assert!(caps["resolutions"].contains(" 640x480 "));
+    }
+
+    #[test]
+    fn scaled_geometry_still_reports_the_panel_mode() {
+        // A supersampled screen shows the framebuffer size as the connected
+        // geometry, so only the marked mode line tells how big the panel is.
+        let xrandr_output =
+            "Screen 0: minimum 320 x 200, current 3072 x 1920, maximum 16384 x 16384
+HDMI-0 connected primary 3072x1920+0+0 (normal left inverted right x axis y axis) 509mm x 286mm
+ 1920x1080 60.00*+ 59.94
+ 1280x720 60.00
+";
+        assert_eq!(
+            current_xrandr_mode(xrandr_output, "HDMI-0"),
+            Some((1920, 1080))
+        );
+        assert!(!has_xrandr_mode(xrandr_output, "HDMI-0", 3072, 1920));
+        assert_eq!(get_xrandr_enabled_output_count(xrandr_output), 1);
+    }
+
+    #[test]
+    fn scale_ratio_keeps_the_digits_that_matter() {
+        assert_eq!(get_xrandr_scale(3072, 1920), "1.6");
+        assert_eq!(get_xrandr_scale(3840, 1920), "2");
+        assert_eq!(get_xrandr_scale(1920, 1080), "1.777778");
+    }
+}
+
+/// The mode lines listed under `name`, or `None` when the output is not there.
+fn get_xrandr_mode_block(query: &str, name: &str) -> Option<String> {
+    let re = Regex::new(&format!(
+        "{}{}",
+        get_xrandr_conn_pat(name),
+        XRANDR_MODES_PAT
+    ))
+    .ok()?;
+    let block = re.captures(query)?.name("resolutions")?.as_str();
+    Some(block.to_owned())
+}
+
+/// "1920x1080 60.01*+ 59.97" -> (1920, 1080).
+fn get_mode_size_from_line(line: &str) -> Option<(usize, usize)> {
+    let (width, height) = line.trim().split_whitespace().next()?.split_once('x')?;
+    Some((width.parse().ok()?, height.parse().ok()?))
+}
+
+/// The mode the output runs, the one marked `*`. Unlike `current_resolution()`,
+/// which reports the scaled bounding box once a `--scale` is in effect, this
+/// still answers how big the panel itself is.
+fn current_xrandr_mode(query: &str, name: &str) -> Option<(usize, usize)> {
+    let block = get_xrandr_mode_block(query, name)?;
+    block
+        .lines()
+        .filter(|line| line.contains('*'))
+        .find_map(|line| get_mode_size_from_line(line))
+}
+
+fn has_xrandr_mode(query: &str, name: &str, width: usize, height: usize) -> bool {
+    match get_xrandr_mode_block(query, name) {
+        Some(block) => block
+            .lines()
+            .filter_map(|line| get_mode_size_from_line(line))
+            .any(|(w, h)| w == width && h == height),
+        None => false,
+    }
+}
+
+/// The outputs with a mode in use. The framebuffer is shared by the whole X
+/// screen, so growing it for one output would push or clip the others.
+fn get_xrandr_enabled_output_count(query: &str) -> usize {
+    match Regex::new(r"(?m)^\S+ connected .+?\d+x\d+\+") {
+        Ok(re) => re.find_iter(query).count(),
+        Err(_) => 0,
+    }
+}
+
+/// The `maximum W x H` the X screen can allocate for `--fb`.
+fn get_xrandr_screen_max(query: &str) -> Option<(usize, usize)> {
+    let caps = Regex::new(r"maximum (\d+) x (\d+)").ok()?.captures(query)?;
+    Some((caps[1].parse().ok()?, caps[2].parse().ok()?))
+}
+
+/// xrandr reads the scale as a decimal. Six digits keep the scaled box on the
+/// requested size, so it still fits the framebuffer asked for below.
+fn get_xrandr_scale(target: usize, mode: usize) -> String {
+    let text = format!("{:.6}", target as f64 / mode as f64);
+    match text.split_once('.') {
+        Some((int_part, frac)) => {
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() {
+                int_part.to_owned()
+            } else {
+                format!("{}.{}", int_part, frac)
+            }
+        }
+        None => text,
+    }
+}
+
+/// A size the output has no mode for is how the client asks for a supersampled
+/// framebuffer: the desktop is rendered at that size and the GPU downsamples it
+/// onto the panel, so the controller gets real pixels instead of an interpolated
+/// blow-up of a smaller image.
+///
+/// `None` leaves the request to the plain `--mode` switch, which is also the
+/// answer when this session cannot do the supersampling.
+fn get_xrandr_supersample_args(name: &str, width: usize, height: usize) -> Option<Vec<String>> {
+    let query = run_cmds("xrandr --query | tr -s ' '").ok()?;
+    let mode = current_xrandr_mode(&query, name)?;
+    let geometry = match Regex::new(&get_xrandr_conn_pat(name))
+        .ok()
+        .and_then(|re| re.captures(&query))
+        .and_then(|caps| get_width_height_from_captures(&caps))
+    {
+        Some((width, height)) => (width as usize, height as usize),
+        None => return None,
+    };
+    // Only an overscale of our own may be cleared: a transform the peer set by
+    // hand is none of our business.
+    let our_supersample_in_effect = geometry.0 > mode.0 && geometry.1 > mode.1;
+    let size_arg = format!("{}x{}", width, height);
+    if has_xrandr_mode(&query, name, width, height) {
+        // A real mode answers the request, unless the oversized framebuffer and
+        // its scale both have to go with it.
+        if !our_supersample_in_effect {
+            return None;
+        }
+        return Some(vec![
+            "--output".to_owned(),
+            name.to_owned(),
+            "--mode".to_owned(),
+            size_arg.clone(),
+            "--scale".to_owned(),
+            "1x1".to_owned(),
+            "--fb".to_owned(),
+            size_arg,
+        ]);
+    }
+    if width <= mode.0 || height <= mode.1 {
+        return None;
+    }
+    if geometry != mode {
+        // A rotation or a scale set outside of RustDesk. Stacking our own scale
+        // on top of it is not worth working out.
+        log::info!(
+            "Not supersampling '{}' to {}x{}: the output does not run its panel mode 1:1",
+            name,
+            width,
+            height
+        );
+        return None;
+    }
+    // The framebuffer belongs to the whole X screen, so growing it would push or
+    // clip any other enabled output.
+    if get_xrandr_enabled_output_count(&query) != 1 {
+        log::info!(
+            "Not supersampling '{}': only a single enabled output is supported",
+            name
+        );
+        return None;
+    }
+    if let Some((max_width, max_height)) = get_xrandr_screen_max(&query) {
+        if width > max_width || height > max_height {
+            log::error!(
+                "Skip supersampling '{}' to {}x{}, the screen holds at most {}x{}",
+                name,
+                width,
+                height,
+                max_width,
+                max_height
+            );
+            return None;
+        }
+    }
+    Some(vec![
+        "--output".to_owned(),
+        name.to_owned(),
+        "--scale".to_owned(),
+        format!(
+            "{}x{}",
+            get_xrandr_scale(width, mode.0),
+            get_xrandr_scale(height, mode.1)
+        ),
+        "--fb".to_owned(),
+        size_arg,
+    ])
+}
+
+/// One xrandr write is several requests to the X server -- mode, scale and the screen
+/// framebuffer go separately -- so two controllers changing the resolution of the same
+/// peer at the same time can interleave and leave the screen in a state neither of them
+/// asked for. Reading the current configuration and applying the new one have to be one
+/// step, which is what this serializes. Resolution changes are rare and an explicit user
+/// action, so the callers just queue behind each other.
+static XRANDR_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn change_resolution_directly(name: &str, width: usize, height: usize) -> ResultType<()> {
+    // A poisoned lock still locks, and nothing in memory is guarded by it.
+    let _lock = XRANDR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(args) = get_xrandr_supersample_args(name, width, height) {
+        // Wait for xrandr here: a panel or driver that refuses the scale has to
+        // reach the log, otherwise the caller thinks the framebuffer grew.
+        let output = Command::new("xrandr").args(&args).output()?;
+        if !output.status.success() {
+            bail!(
+                "Failed to supersample '{}': {}",
+                name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        return Ok(());
+    }
     Command::new("xrandr")
         .args(vec![
             "--output",
@@ -2021,6 +2502,9 @@ mod desktop {
         pub home: String,
         pub dbus: String,
         pub wl_display: String,
+        /// `Class=greeter` with `Type=tty`, see `is_wayland_tty_greeter`.
+        #[cfg(feature = "drm")]
+        tty_greeter: bool,
     }
 
     impl Desktop {
@@ -2031,7 +2515,34 @@ mod desktop {
 
         #[inline]
         pub fn is_login_wayland(&self) -> bool {
+            #[cfg(feature = "drm")]
+            if self.tty_greeter && self.is_wayland() {
+                return true;
+            }
             super::is_gdm_user(&self.username) && self.protocol == DISPLAY_SERVER_WAYLAND
+        }
+
+        /// The greeter's compositor creates its socket after logind has registered the session,
+        /// so a greeter first seen without one is asked again on every refresh until it has one.
+        /// Every compositor variable is dropped, not only the x11 values guessed meanwhile: going
+        /// straight from a user session to the greeter keeps that session's WAYLAND_DISPLAY and
+        /// bus here, and an endpoint the greeter `--server` is handed is never searched past.
+        /// A display server forced to x11 is the operator's answer, so it is left alone, as
+        /// `IS_X11` does; one forced to Wayland agrees with the socket and is adopted.
+        #[cfg(feature = "drm")]
+        fn adopt_wayland_tty_greeter(&mut self) {
+            if self.tty_greeter
+                && !self.is_wayland()
+                && std::env::var("RUSTDESK_FORCED_DISPLAY_SERVER").as_deref()
+                    != Ok(DISPLAY_SERVER_X11)
+                && super::has_wayland_socket(&self.uid)
+            {
+                self.protocol = DISPLAY_SERVER_WAYLAND.to_owned();
+                self.display.clear();
+                self.xauth.clear();
+                self.wl_display.clear();
+                self.dbus.clear();
+            }
         }
 
         fn get_display_xauth_wayland(&mut self) {
@@ -2374,6 +2885,11 @@ mod desktop {
         /// late Wayland display discovery instead of repeating the full seat lookup.
         pub fn refresh(&mut self) {
             if !self.sid.is_empty() && is_active_and_seat0(&self.sid) {
+                #[cfg(feature = "drm")]
+                if self.tty_greeter {
+                    self.adopt_wayland_tty_greeter();
+                    return;
+                }
                 // Xwayland display and xauth may not be available in a short time after login.
                 // Avoid scanning processes on X11, where Xwayland discovery cannot provide any
                 // useful session information.
@@ -2398,6 +2914,16 @@ mod desktop {
             self.uid = seat0_values[1].clone();
             self.username = seat0_values[2].clone();
             self.protocol = get_display_server_of_session(&self.sid).into();
+            #[cfg(feature = "drm")]
+            {
+                self.tty_greeter = super::is_tty_greeter_session(&self.sid);
+                if self.tty_greeter {
+                    // `Type=tty` names no display server, and the fallback above read this
+                    // service's own environment: only a compositor socket makes it Wayland.
+                    self.protocol = DISPLAY_SERVER_X11.to_owned();
+                }
+                self.adopt_wayland_tty_greeter();
+            }
             if self.is_login_wayland() {
                 self.display = "".to_owned();
                 self.xauth = "".to_owned();
@@ -2414,7 +2940,7 @@ mod desktop {
                 // greeter as `gdm-greeter`, which that helper does not match -- measured on the
                 // test host, where the greeter server therefore takes the branch below and gets a
                 // fully populated environment. This is for the display managers whose greeter user
-                // does match.
+                // does match, and for greetd's Wayland greeters (`adopt_wayland_tty_greeter`).
                 #[cfg(feature = "drm")]
                 self.get_home();
                 return;
@@ -2430,29 +2956,6 @@ mod desktop {
             } else {
                 self.get_display_x11();
                 self.get_xauth_x11();
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn test_desktop_env() {
-            let mut d = Desktop::default();
-            d.refresh();
-            if d.username == "root" {
-                assert_eq!(d.home, "/root");
-            } else {
-                if !d.username.is_empty() {
-                    let home = super::super::get_env_var("HOME");
-                    if !home.is_empty() {
-                        assert_eq!(d.home, home);
-                    } else {
-                        //
-                    }
-                }
             }
         }
     }

@@ -1,8 +1,48 @@
+#include <stdio.h>
 #include <windows.h>
 #include <wtsapi32.h>
+
+// mingw-w64 has no WTSINFOEXW / WTSSessionInfoEx.
+#if defined(__MINGW32__) && !defined(WTS_SESSIONSTATE_UNKNOWN)
+#define WTS_SESSIONSTATE_UNKNOWN 0xFFFFFFFF
+#define WTS_SESSIONSTATE_LOCK 0
+#define WTS_SESSIONSTATE_UNLOCK 1
+#define WTSSessionInfoEx ((WTS_INFO_CLASS)25)
+typedef struct _WTSINFOEX_LEVEL1_W
+{
+    ULONG SessionId;
+    WTS_CONNECTSTATE_CLASS SessionState;
+    LONG SessionFlags;
+    WCHAR WinStationName[WINSTATIONNAME_LENGTH];
+    WCHAR UserName[USERNAME_LENGTH + 1];
+    WCHAR DomainName[DOMAIN_LENGTH + 1];
+    LARGE_INTEGER LogonTime;
+    LARGE_INTEGER ConnectTime;
+    LARGE_INTEGER DisconnectTime;
+    LARGE_INTEGER LastInputTime;
+    LARGE_INTEGER CurrentTime;
+    DWORD IncomingBytes;
+    DWORD OutgoingBytes;
+    DWORD IncomingFrames;
+    DWORD OutgoingFrames;
+    DWORD IncomingCompressedBytes;
+    DWORD OutgoingCompressedBytes;
+} WTSINFOEX_LEVEL1_W, *PWTSINFOEX_LEVEL1_W;
+typedef struct _WTSINFOEX_LEVEL_W
+{
+    WTSINFOEX_LEVEL1_W WTSInfoExLevel1;
+} WTSINFOEX_LEVEL_W, *PWTSINFOEX_LEVEL_W;
+typedef struct _WTSINFOEXW
+{
+    DWORD Level;
+    WTSINFOEX_LEVEL_W Data;
+} WTSINFOEXW, *PWTSINFOEXW;
+#endif
+
 #include <tlhelp32.h>
 #include <comdef.h>
 #include <xpsprint.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdint>
 #include <intrin.h>
@@ -14,6 +54,23 @@
 #include <vector>
 #include <sddl.h>
 #include <memory>
+
+#ifdef RUSTDESK_SCITER
+// Share the runner's service operations without loading either UI framework.
+#include "../../flutter/windows/runner/service_control.h"
+
+extern "C" DWORD run_service_control()
+{
+    int count = 0;
+    wchar_t** args = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (!args) {
+        return GetLastError();
+    }
+    const DWORD result = service_control::RunCommand(count, args);
+    LocalFree(args);
+    return result;
+}
+#endif
 
 extern "C" uint32_t get_session_user_info(PWSTR bufin, uint32_t nin, uint32_t id);
 
@@ -37,6 +94,9 @@ static BOOL GetProcessUserName(DWORD processID, LPWSTR outUserName, DWORD inUser
     PTOKEN_USER tokenUser = NULL;
     wchar_t *userName = NULL;
     wchar_t *domainName = NULL;
+    DWORD tokenInfoLength = 0;
+    DWORD userSize = 0;
+    DWORD domainSize = 0;
 
     hProcess = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, processID);
     if (hProcess == NULL)
@@ -47,7 +107,6 @@ static BOOL GetProcessUserName(DWORD processID, LPWSTR outUserName, DWORD inUser
     {
         goto cleanup;
     }
-    DWORD tokenInfoLength = 0;
     GetTokenInformation(hToken, TokenUser, NULL, 0, &tokenInfoLength);
     if (tokenInfoLength == 0)
     {
@@ -62,8 +121,6 @@ static BOOL GetProcessUserName(DWORD processID, LPWSTR outUserName, DWORD inUser
     {
         goto cleanup;
     }
-    DWORD userSize = 0;
-    DWORD domainSize = 0;
     SID_NAME_USE snu;
     LookupAccountSidW(NULL, tokenUser->User.Sid, NULL, &userSize, NULL, &domainSize, &snu);
     if (userSize == 0 || domainSize == 0)
@@ -604,14 +661,16 @@ extern "C"
         return rdp_or_console;
     }
 
-    BOOL is_session_locked(DWORD session_id)
+    // WTSInfoExLevel1.SessionFlags, or WTS_SESSIONSTATE_UNKNOWN when it cannot be read.
+    DWORD get_session_flags(DWORD session_id)
     {
+        DWORD flags = WTS_SESSIONSTATE_UNKNOWN;
+        // WTS_CURRENT_SESSION, which would query the caller's session instead.
         if (session_id == 0xFFFFFFFF) {
-            return FALSE;
+            return flags;
         }
         PWTSINFOEXW pInfo = NULL;
         DWORD bytes = 0;
-        BOOL locked = FALSE;
         if (WTSQuerySessionInformationW(
                 WTS_CURRENT_SERVER_HANDLE,
                 session_id,
@@ -619,13 +678,13 @@ extern "C"
                 (LPWSTR *)&pInfo,
                 &bytes)) {
             if (pInfo && pInfo->Level == 1) {
-                locked = (pInfo->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK);
+                flags = (DWORD)pInfo->Data.WTSInfoExLevel1.SessionFlags;
             }
             if (pInfo) {
                 WTSFreeMemory(pInfo);
             }
         }
-        return locked;
+        return flags;
     }
 
     uint32_t get_active_user(PWSTR bufin, uint32_t nin, BOOL rdp)
@@ -638,7 +697,7 @@ extern "C"
         {
             if (buf)
             {
-                nout = min(nin, n);
+                nout = (std::min)(nin, (uint32_t)n);
                 memcpy(bufin, buf, nout);
                 WTSFreeMemory(buf);
             }
@@ -655,7 +714,7 @@ extern "C"
         {
             if (buf)
             {
-                nout = min(nin, n);
+                nout = (std::min)(nin, (uint32_t)n);
                 memcpy(bufin, buf, nout);
                 WTSFreeMemory(buf);
             }

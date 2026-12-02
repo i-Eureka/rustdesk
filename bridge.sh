@@ -1,4 +1,4 @@
-#/bin/bash
+#!/bin/bash
 mv ../flutter ../flutter-3.24.5
 mv ../flutter-3.22.3 ../flutter
 flutter doctor -v
